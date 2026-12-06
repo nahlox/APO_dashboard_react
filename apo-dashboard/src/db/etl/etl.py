@@ -106,13 +106,29 @@ def get_periode_id(annee: int, mois: int) -> int | None:
 def log(msg: str):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
+def _trouver_sheet(sheetnames, sheet_name: str):
+    """Retrouve un onglet en tolérant espaces superflus, casse et accents
+    (ex. 'DECEMBRE 2026 ' ou 'Décembre 2026' pour 'DECEMBRE 2026')."""
+    if sheet_name in sheetnames:
+        return sheet_name
+    import unicodedata
+    def norm(s):
+        s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
+        return " ".join(s.upper().split())
+    cible = norm(sheet_name)
+    for s in sheetnames:
+        if norm(s) == cible:
+            return s
+    return None
+
 def lire_sheet(path: Path, sheet_name: str):
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    if sheet_name not in wb.sheetnames:
+    reel = _trouver_sheet(wb.sheetnames, sheet_name)
+    if reel is None:
         log(f"  ⚠️  Sheet '{sheet_name}' introuvable dans {path.name}")
         wb.close()
         return None
-    lignes = list(wb[sheet_name].iter_rows(values_only=True))
+    lignes = list(wb[reel].iter_rows(values_only=True))
     wb.close()
     return lignes
 

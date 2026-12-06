@@ -29,6 +29,7 @@ const money = (v: number) => {
   return Math.round(v) + ' FCFA'
 }
 const iso = (d: Date) => d.toISOString().slice(0, 10)
+const addDays = (s: string, n: number) => iso(new Date(Date.parse(s + 'T00:00:00Z') + n * 86400000))
 const frDate = (s: string) =>
   new Date(s + 'T00:00:00').toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })
 
@@ -44,7 +45,7 @@ function delta(cur: number, prev: number, higherIsBetter = true) {
 interface Alert { emoji: string; msg: string }
 
 // ── Agrégat production/ventes/charges sur une fenêtre de dates ──────────────
-async function aggregate(sb: any, tenant: string, start: string, end: string) {
+async function aggregate(sb: any, tenant: string, start: string, end: string, skipCaisse: string[]) {
   const [prodRes, vhRes, vpaRes, vfRes, vbRes, c1Res, c2Res] = await Promise.all([
     sb.from('production_journaliere')
       .select('date_production, taux_extraction, regime_recu_kg, regime_traite_kg, huile_produite_kg, livraison_citerne_kg')
@@ -58,25 +59,35 @@ async function aggregate(sb: any, tenant: string, start: string, end: string) {
       .gte('date_vente', start).lte('date_vente', end),
     sb.from('ventes_bassin').select('montant_fcfa').eq('tenant_id', tenant)
       .gte('date_vente', start).lte('date_vente', end),
-    sb.from('caisse_apo').select('credit_fcfa').eq('tenant_id', tenant)
+    sb.from('caisse_apo').select('credit_fcfa, libelle').eq('tenant_id', tenant)
       .gte('date_mouvement', start).lte('date_mouvement', end).gt('credit_fcfa', 0),
-    sb.from('caisse_apo2').select('credit_fcfa').eq('tenant_id', tenant)
+    sb.from('caisse_apo2').select('credit_fcfa, libelle').eq('tenant_id', tenant)
       .gte('date_mouvement', start).lte('date_mouvement', end).gt('credit_fcfa', 0),
   ])
 
+  // Une erreur de requête ne doit plus se transformer silencieusement en « 0 »
+  for (const r of [prodRes, vhRes, vpaRes, vfRes, vbRes, c1Res, c2Res])
+    if (r.error) throw new Error(`Requête rapport échouée : ${r.error.message}`)
+
   const prod = prodRes.data ?? []
-  const sum = (rows: any[], k: string) => rows.reduce((s, r) => s + (r[k] ?? 0), 0)
+  const sum = (rows: any[], k: string) => rows.reduce((s, r) => s + Number(r[k] ?? 0), 0)
 
   const recus   = sum(prod, 'regime_recu_kg')
   const traites = sum(prod, 'regime_traite_kg')
   const huile   = sum(prod, 'huile_produite_kg')
   const citernes = sum(prod, 'livraison_citerne_kg')
-  const teVals  = prod.map((r: any) => r.taux_extraction ?? 0).filter((v: number) => v > 0)
-  const teAvg   = teVals.length ? teVals.reduce((s: number, v: number) => s + v, 0) / teVals.length : 0
+  // TE = huile totale / régimes traités totaux (même formule que le dashboard),
+  // et non la moyenne des TE journaliers (faussée les jours de traitement partiel)
+  const teAvg   = traites > 0 ? huile / traites : 0
 
   const revenue = sum(vhRes.data ?? [], 'montant_fcfa') + sum(vpaRes.data ?? [], 'montant_fcfa')
                 + sum(vfRes.data ?? [], 'montant_fcfa') + sum(vbRes.data ?? [], 'montant_fcfa')
-  const charges = sum(c1Res.data ?? [], 'credit_fcfa') + sum(c2Res.data ?? [], 'credit_fcfa')
+  // Charges hors transferts inter-caisses / approvisionnements (même règle que kpis_mensuels)
+  const prefixes = skipCaisse.map(k => k.toUpperCase())
+  const isTransfer = (lib: string | null) => prefixes.some(k => (lib ?? '').toUpperCase().startsWith(k))
+  const charges = [...(c1Res.data ?? []), ...(c2Res.data ?? [])]
+    .filter((r: any) => !isTransfer(r.libelle))
+    .reduce((s: number, r: any) => s + Number(r.credit_fcfa ?? 0), 0)
 
   return { recus, traites, huile, citernes, teAvg, revenue, charges, nbJours: prod.length }
 }
@@ -93,7 +104,7 @@ async function oilSeries(sb: any, tenant: string, endDay: string, days = 7) {
   for (let i = 0; i < days; i++) {
     const dk = iso(new Date(start.getTime() + i * 86400000))
     const row = rows.find((r: any) => r.date_production === dk)
-    out.push({ date: dk, kg: row?.huile_produite_kg ?? 0 })
+    out.push({ date: dk, kg: Number(row?.huile_produite_kg ?? 0) })
   }
   return out
 }
@@ -180,6 +191,8 @@ Deno.serve(async (req) => {
     // ── 1. Fenêtres de dates selon le mode ──────────────────────────────────
     let wStart: string, wEnd: string, pStart: string, pEnd: string
     let periodLabel: string, cmpLabel: string, chartTitle: string, kind: string
+    let retardJours = 0
+    const skipCaisse: string[] = tCfg.skip_caisse ?? ['TRANSFERT', 'VIREMENT', 'VERSEMENT', 'DEPOT', 'APPRO']
 
     if (period === 'weekly') {
       // Semaine écoulée (lun→dim) vs semaine d'avant
@@ -196,20 +209,29 @@ Deno.serve(async (req) => {
       chartTitle = "Production d'huile (T) par jour"
       kind = 'hebdomadaire'
     } else {
-      // Quotidien : toujours J-1 (hier), quelles que soient les données trouvées
-      const refDay = iso(new Date(new Date(today + 'T00:00:00').getTime() - 86400000))
-      const prevDay = iso(new Date(new Date(today + 'T00:00:00').getTime() - 2 * 86400000))
+      // Quotidien : dernier jour réellement saisi (≤ hier). L'Excel contient une
+      // ligne vide/à zéro pour chaque jour du mois : sans ça, le rapport tombait
+      // toujours sur une journée pas encore remplie et affichait 0 partout.
+      const hier = addDays(today, -1)
+      const { data: last, error: lastErr } = await sb.from('production_journaliere')
+        .select('date_production')
+        .eq('tenant_id', tenant_id).lte('date_production', hier).gte('date_production', addDays(today, -15))
+        .or('regime_recu_kg.gt.0,regime_traite_kg.gt.0,huile_produite_kg.gt.0')
+        .order('date_production', { ascending: false }).limit(1)
+      if (lastErr) throw new Error(`Recherche du dernier jour saisi : ${lastErr.message}`)
+      const refDay: string = last?.[0]?.date_production ?? hier
+      retardJours = Math.round((Date.parse(hier) - Date.parse(refDay)) / 86400000)
       wStart = refDay; wEnd = refDay
-      pStart = prevDay; pEnd = prevDay
-      periodLabel = `Journée du ${frDate(refDay)}`
+      pStart = addDays(refDay, -1); pEnd = pStart
+      periodLabel = `Journée du ${frDate(refDay)}` + (retardJours > 0 ? ' (dernière saisie)' : '')
       cmpLabel = 'vs veille'
       chartTitle = "Production d'huile (T) — 7 derniers jours"
       kind = 'quotidien'
     }
 
     const [cur, prev] = await Promise.all([
-      aggregate(sb, tenant_id, wStart, wEnd),
-      aggregate(sb, tenant_id, pStart, pEnd),
+      aggregate(sb, tenant_id, wStart, wEnd, skipCaisse),
+      aggregate(sb, tenant_id, pStart, pEnd, skipCaisse),
     ])
 
     // En hebdo, on saute s'il n'y a aucune donnée. En quotidien, on envoie toujours J-1.
@@ -222,6 +244,8 @@ Deno.serve(async (req) => {
 
     // ── 2. Alertes ──────────────────────────────────────────────────────────
     const alerts: Alert[] = []
+    if (retardJours > 0)
+      alerts.push({ emoji: '⏳', msg: `Production non saisie depuis le ${frDate(wEnd)} (${retardJours} jour${retardJours > 1 ? 's' : ''} de retard dans le tableau de production)` })
     // Pas d'alerte sur une journée sans aucune donnée (évite les faux "−100%")
     const hasData = cur.nbJours > 0 && (cur.recus > 0 || cur.huile > 0)
     if (hasData && cur.teAvg > 0 && cur.teAvg < SEUIL_TE_BAS)
@@ -254,6 +278,7 @@ ${periodLabel} :
 
 ${alerts.length ? 'Points de vigilance :\n' + alerts.map(a => '- ' + a.msg).join('\n') : 'Aucune alerte.'}
 
+${retardJours > 0 ? `Note : les jours suivants ne sont pas encore saisis dans le tableau de production (retard de saisie, PAS un arrêt d'usine). N'interprète pas cette absence comme un arrêt.\n` : ''}${cur.traites === 0 && cur.recus > 0 ? "Note : aucun régime traité ce jour-là (réception seule, stockage) — c'est un fonctionnement normal par lots.\n" : ''}
 Règles : identifie la tendance dominante et le point le plus important. Pas de liste, pas d'emoji, pas de salutation, pas de mention du coût de revient.`
       }]
     })

@@ -223,14 +223,30 @@ def telecharger_dropbox(dropbox_path: str, max_retries: int = 3) -> bytes | None
                 raise
 
 
+def _trouver_sheet(sheetnames, sheet_name: str):
+    """Retrouve un onglet en tolérant espaces superflus, casse et accents
+    (ex. 'DECEMBRE 2026 ' ou 'Décembre 2026' pour 'DECEMBRE 2026')."""
+    if sheet_name in sheetnames:
+        return sheet_name
+    import unicodedata
+    def norm(s):
+        s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
+        return " ".join(s.upper().split())
+    cible = norm(sheet_name)
+    for s in sheetnames:
+        if norm(s) == cible:
+            return s
+    return None
+
 def lire_sheet(content: bytes, sheet_name: str):
     """Parse un onglet Excel depuis des bytes en mémoire."""
     wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-    if sheet_name not in wb.sheetnames:
+    reel = _trouver_sheet(wb.sheetnames, sheet_name)
+    if reel is None:
         log(f"  ⚠️  Sheet '{sheet_name}' introuvable (sheets dispo : {wb.sheetnames[:5]})")
         wb.close()
         return None
-    lignes = list(wb[sheet_name].iter_rows(values_only=True))
+    lignes = list(wb[reel].iter_rows(values_only=True))
     wb.close()
     return lignes
 

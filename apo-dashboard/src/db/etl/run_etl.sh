@@ -20,6 +20,17 @@ echo "===== $(date '+%Y-%m-%d %H:%M:%S') — APO ETL démarré =====" >> "$LOG_F
 BANK_FILE="$HOME/Dropbox/APO/Compta/2026/BANK APO/BANK APO 2026.xlsx"
 
 cd "$ETL_DIR"
+
+# Au réveil du Mac, le réseau n'est pas toujours prêt (erreurs "nodename nor
+# servname provided") : on attend jusqu'à 3 min que Supabase réponde.
+for i in $(seq 1 18); do
+    if /usr/bin/curl -s -o /dev/null --max-time 5 https://iwfgvhenqzdutjcxhuip.supabase.co; then
+        break
+    fi
+    echo "  … réseau indisponible, nouvel essai dans 10 s ($i/18)" >> "$LOG_FILE"
+    sleep 10
+done
+
 "$PYTHON" etl.py --tenant apo >> "$LOG_FILE" 2>&1
 
 echo "--- $(date '+%Y-%m-%d %H:%M:%S') — ETL Banque ---" >> "$LOG_FILE"
