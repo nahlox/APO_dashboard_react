@@ -260,29 +260,42 @@ Deno.serve(async (req) => {
     }
 
     // ── 3. Synthèse IA (Claude Haiku) ───────────────────────────────────────
-    const aiMsg = await ai.messages.create({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 200,
-      messages: [{
-        role: 'user',
-        content: `Tu es le directeur analytique de ${brandNom}, une huilerie de transformation d'huile de palme.
-Rédige une synthèse de 2 phrases (français, professionnel et direct) pour le rapport ${kind} destiné à la direction.
+    // Synthèse de secours (sans IA) : le rapport doit partir même si l'API IA
+    // est indisponible (ex. crédit épuisé), au lieu de planter en 500.
+    const fallback = cur.traites > 0 || cur.recus > 0
+      ? `${period === 'weekly' ? periodLabel : 'Le ' + frDate(wEnd)} : ${T(cur.recus)} T de régimes reçus, ${T(cur.traites)} T traités et ${T(cur.huile)} T d'huile produite` +
+        (cur.teAvg > 0 ? ` (taux d'extraction ${pct(cur.teAvg)} %).` : '.') +
+        (retardJours > 0 ? ` Les ${retardJours} jour(s) suivant(s) ne sont pas encore saisis dans le tableau de production.` : '')
+      : `Aucune production saisie pour ${periodLabel.toLowerCase()}.`
+    let synthese = fallback
+    try {
+      const aiMsg = await ai.messages.create({
+        model: 'claude-haiku-4-5-20251001',
+        max_tokens: 200,
+        messages: [{
+          role: 'user',
+          content: `Tu es le directeur analytique de ${brandNom}, une huilerie de transformation d'huile de palme.
+  Rédige une synthèse de 2 phrases (français, professionnel et direct) pour le rapport ${kind} destiné à la direction.
 
-${periodLabel} :
-- Régimes reçus : ${T(cur.recus)}T (${cmpLabel} ${T(prev.recus)}T)
-- Régimes traités : ${T(cur.traites)}T
-- Huile produite : ${T(cur.huile)}T (${cmpLabel} ${T(prev.huile)}T)
-- Taux d'extraction : ${pct(cur.teAvg)}% (${cmpLabel} ${pct(prev.teAvg)}%)
-- Revenus ventes : ${money(cur.revenue)}
-- Charges : ${money(cur.charges)}
+  ${periodLabel} :
+  - Régimes reçus : ${T(cur.recus)}T (${cmpLabel} ${T(prev.recus)}T)
+  - Régimes traités : ${T(cur.traites)}T
+  - Huile produite : ${T(cur.huile)}T (${cmpLabel} ${T(prev.huile)}T)
+  - Taux d'extraction : ${pct(cur.teAvg)}% (${cmpLabel} ${pct(prev.teAvg)}%)
+  - Revenus ventes : ${money(cur.revenue)}
+  - Charges : ${money(cur.charges)}
 
-${alerts.length ? 'Points de vigilance :\n' + alerts.map(a => '- ' + a.msg).join('\n') : 'Aucune alerte.'}
+  ${alerts.length ? 'Points de vigilance :\n' + alerts.map(a => '- ' + a.msg).join('\n') : 'Aucune alerte.'}
 
-${retardJours > 0 ? `Note : les jours suivants ne sont pas encore saisis dans le tableau de production (retard de saisie, PAS un arrêt d'usine). N'interprète pas cette absence comme un arrêt.\n` : ''}${cur.traites === 0 && cur.recus > 0 ? "Note : aucun régime traité ce jour-là (réception seule, stockage) — c'est un fonctionnement normal par lots.\n" : ''}
-Règles : identifie la tendance dominante et le point le plus important. Pas de liste, pas d'emoji, pas de salutation, pas de mention du coût de revient.`
-      }]
-    })
-    const synthese = (aiMsg.content[0] as { text: string }).text.trim()
+  ${retardJours > 0 ? `Note : les jours suivants ne sont pas encore saisis dans le tableau de production (retard de saisie, PAS un arrêt d'usine). N'interprète pas cette absence comme un arrêt.\n` : ''}${cur.traites === 0 && cur.recus > 0 ? "Note : aucun régime traité ce jour-là (réception seule, stockage) — c'est un fonctionnement normal par lots.\n" : ''}
+  Règles : identifie la tendance dominante et le point le plus important. Pas de liste, pas d'emoji, pas de salutation, pas de mention du coût de revient.`
+        }]
+      })
+      const txt = (aiMsg.content[0] as { text: string }).text?.trim()
+      if (txt) synthese = txt
+    } catch (e) {
+      console.error('Synthèse IA indisponible, texte de secours utilisé :', String(e))
+    }
 
     // ── 4. Construction de l'email HTML ─────────────────────────────────────
     const marge = cur.revenue - cur.charges
